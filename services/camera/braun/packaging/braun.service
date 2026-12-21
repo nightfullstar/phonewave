@@ -9,6 +9,10 @@ ExecStart=/usr/bin/braun
 User=braun
 Group=braun
 SupplementaryGroups=video render
+DeviceAllow=/dev/dri/renderD128 rw
+DeviceAllow=char-drm rw
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-media rw
 CacheDirectory=braun
 Environment=XDG_CACHE_HOME=/var/cache/braun
 Restart=on-failure

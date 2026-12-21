@@ -14,7 +14,7 @@ use crate::camera::{
 /// Linear luminance auto exposure aims the mean at.
 const TARGET_MEAN: f32 = 0.18;
 /// At most this share of the frame may sit over `HIGHLIGHT`.
-const HIGHLIGHT_SHARE: f32 = 0.04;
+const HIGHLIGHT_SHARE: f32 = 0.01;
 const HIGHLIGHT: f32 = 0.9;
 /// Exposure changes by the square root of what the meter asks, at most
 /// this factor a step, and not at all within the dead band.
@@ -35,7 +35,7 @@ const KEEP_WARM: f32 = 0.4;
 /// White balance follows its estimate this much each frame, in log space.
 const AWB_SPEED: f32 = 0.25;
 /// Raw codes below clipping over which a cell goes to white.
-pub const CLIP_RAMP: f32 = 120.0;
+pub const CLIP_RAMP: f32 = 40.0;
 /// A clipping cell is a light source, and goes to white, as its colour
 /// nears grey: its weakest channel over its strongest, from the first to
 /// the second. A saturated colour that clips (a lit blue wall) keeps it.
