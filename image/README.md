@@ -58,7 +58,9 @@ An SSH public key goes in the same way:
 The fastboot appends it to `flashed/authorized_keys` in the installed root,
 and `phonewave-system/flashed-keys` gives it to the phone's person as an
 authorized key: as the phone next starts where it has an account, else when
-setup makes one (`first-user`). An image without `--dev-access` holds no key,
+setup makes one (`first-user`). It goes to
+`/etc/ssh/authorized_keys.d/USER`, outside the home, which stays encrypted
+until the lock PIN: SSH works on a phone still locked after a restart. An image without `--dev-access` holds no key,
 so this is how its user gets SSH.
 
 This fastboot writes only those two partitions and the `boot` and
@@ -73,12 +75,42 @@ the rescue; `install-userdata` asks the installed system for it, which a
 root holding `/etc/phone-rescue` gets once: the rescue removes the file, so
 `fastboot reboot` starts the system again.
 
+The rescue is also the way back from a kernel or init_boot update that
+Packages wrote (`services/boot/phonewave-boot`): where the installed root
+keeps the image an update replaced, its screen says so, and Volume Up
+pressed twice within five seconds writes back the kept kernel, Volume Down
+twice the kept init_boot, then the phone restarts. `fastboot oem restore
+boot` or `fastboot oem restore init_boot` does the same over USB. Both run
+the early userspace's `boot-restore`, which checks the kept image's hash
+and reads the partition back. The rescue's SSH also lets in the installed
+root's `/root/.ssh/authorized_keys`, so a published init_boot, which holds
+no key of its own, still opens to whoever the phone lets in.
+
+The early userspace counts the starts of an update on trial: after three
+that never got Denial running a minute, it writes the kept image back
+itself and restarts (phonewave-boot's README, "The trial"). Each init_boot
+says which release it is in `/etc/init-boot-release` (`id`, `date`,
+`version`, `access`), from the last commit under `initramfs/`, `fastboot/`
+and `init-boot`; `-dirty` when those had uncommitted changes, which the
+list never takes.
+
 The init_boot is the same on every phone. The early userspace takes the
 phone's codename from the device tree's first compatible, its name from the
 model, and its USB addresses from the codename. `image/build` builds it into
 each image; built with `--dev-access`, the rescue's SSH lets in root's keys
 from every phone's vault, and without, nobody. The rescue draws its screen
 only where the device tree describes the bootloader's framebuffer.
+
+The early userspace starts the boot animation first
+(`fastboot/boot-animation.c`): the logo, drawn on the framebuffer at the
+screen's own size, the bootloader's and then the display driver's, with the
+text console off it. It has a start, a loop that runs while the phone
+starts, and an end to black, and it runs on after the switch to the
+installed root. Denial's launcher, `denial-session`, asks for the end just
+before Denial starts, through the FIFO `/run/boot-animation`, and waits
+for it at most two seconds; the animation leaves once Denial holds the
+display, and the console stays off until the next start. Two minutes without Denial play the end too and give the
+console back; the rescue stops it at once, before drawing its own screen.
 
 ## The builder
 
@@ -106,7 +138,7 @@ a package first installs one, phonewave-system's pacman hook enables it, and
 starts a system service on a running phone: the image's install turns them on, and so does the
 update that brings a new one. Updates leave units alone after that, so what
 the user turns off stays off. A device turns on the services its hardware
-has from its boot image's tail.
+has from its boot image's tail ("The kernel's modules").
 
 Phones update from two signed repositories at `packages.denialwm.org`:
 `[denial]` (`arch/$arch`), Denial's releases, and `[denial-phone]`
@@ -161,9 +193,9 @@ needs the new version stops `pacman -Syu`.
 on a phone with no `init_boot`), a read-only erofs
 filesystem that `boot-tail` packs: the kernel's modules, every firmware file
 the phone needs beyond its own partitions (the image carries no
-linux-firmware: it serves phones of every vendor), the units that belong to the kernel, such as
-workarounds for its open issues, the services its hardware has, turned on by
-links in `systemd/system/<target>.wants/`, and what services read about the
+linux-firmware: it serves phones of every vendor), `phone.conf`, which says
+what the phone has, the units that belong to the kernel, such as
+workarounds for its open issues, and what services read about the
 hardware, such as dmail's `dmail/device.toml`. The bootloader loads only the kernel the
 header lists. The early userspace mounts the rest in place, from the
 partition, at `/usr/lib/modules` (`fsoffset=` the payload the header lists,
@@ -174,13 +206,36 @@ points `firmware_class.path` at its `firmware/` and
 hands its `systemd/system/` to systemd through `/run`. Nothing is copied;
 the image holds an empty `/usr/lib/modules`.
 
+`phone.conf` holds one `KEY=VALUE` a line, such as `modem=dmail` or
+`sensors=adsp`. It names no unit: each package whose units only some phones
+run says which units a line turns on, in
+`/usr/lib/phonewave/tail-units/NAME` (its source's `tail-units`), and
+phonewave-system's generator, `usr/lib/systemd/system-generators/phonewave-tail`,
+links them at every boot before systemd loads its units. A rule may also
+match a line of another tail file: the fingerprint session follows the
+`Worker=` of `fingerprint/sensor.conf`. `KEY=*` matches any value, for a
+program that reads its line itself: phonewave-system's `runtime-pm-auto=`
+(platform devices allowed to suspend at runtime, such as a USB controller)
+and `remoteproc-start=` (remote processors their driver leaves off). Unit names stay between packages,
+which update together, and never reach a boot image; a phone without the
+package starts nothing. `phonewave-tail --tail DIR --print` lists what a
+tail turns on, and `image/tests/phonewave-tail` checks every device's;
+`image/tests/phonewave-system-programs` checks the two programs. A tail's
+`denial/outputs.conf` (the panel's mode) becomes the drop-in
+`/etc/denial/outputs.conf.d/50-phonewave.conf`, copied again at each boot,
+which Denial merges into the package's `/etc/denial/outputs.conf`.
+Sleep stays off (`70-phone-sleep.conf` in phonewave-system) unless the
+tail carries `systemd/sleep.conf.d/70-phone-sleep.conf`: tmpfiles copies it
+to `/run` at boot, where it replaces the default, so the phone sleeps only
+with a kernel that resumes reliably.
+
 A package only some phones need stays out of `packages/` and goes in the
 tail: the device's `tail-packages` names it, one name a line, and
 `boot-tail` copies the newest file `image/pack` built for it into the
 tail's `packages/`. At boot, phonewave-system's
 `phonewave-tail-packages.service` installs the ones the phone does not
-have yet, then starts the units the tail's own `<target>.wants/` links name
-from them, which systemd could not see when it planned the boot. From then
+have yet, reloads systemd, and starts the units the tail turns on from
+them, which systemd could not see when it planned the boot. From then
 on they are packages like any other, and `pacman -Syu` keeps them current.
 
 The kernel, its modules and their firmware are one partition write, so they
@@ -201,6 +256,12 @@ A device whose kernel needs it records it in its boot tail
   partition that holds it, without the slot suffix; its filesystem and
   mount options; the folder in it; where the kernel looks for it, under the
   tail's `firmware/`; the files without which the phone cannot come up.
+  A phone whose firmware lies in several partitions, or in logical ones
+  inside `super`, gives a layout instead (`mounts`, `copies`, `firmware`,
+  `files`; the comment at the top of `image/stock-firmware` says how), as
+  the MediaTek phones do. `stock-firmware --lp-table SUPER NAME SLOT` prints
+  a logical partition's device-mapper table, and `image/tests/stock-firmware-lp`
+  checks that reader.
 - `stock-firmware.sha256`: the hashes of that release's files. The signed
   headers (`.mdt`) carry the hashes of their segments, so a few small files
   pin the whole set.
@@ -273,6 +334,19 @@ its setup instead of the lock screen. No "configured" flag.
 - `first-user --zone TIME_ZONE`, as setup's time zone step ends, sets the
   zone and its country as the one the Wi-Fi radios follow, before setup's
   Wi-Fi step looks for networks.
+- `first-user --encrypt` then encrypts the account's home and its
+  Droidloom folder (`/var/lib/droidloom/users/UID`) with
+  `phonewave-encryption`, its key sealed with that PIN, in TrustZone where
+  the tail names it, or with none. The image's root has the ext4 features
+  fscrypt needs; an older root gets them there. A failure leaves the folders
+  plain (status 6 where TrustZone did not take the key, else 1), and setup
+  asks whether to try again or go on without encryption. On a phone without
+  TrustZone (status 8) setup warns that nothing keeps the key securely and
+  asks first; agreed, `--encrypt --without-trustzone` seals it with the PIN
+  alone.
+- With a PIN, setup offers a recovery key (skippable): `first-user
+  --recovery-key` makes it once and prints it, and setup shows it until the
+  person goes on. Skipped, none is made.
 - With a PIN and a fingerprint reader, setup then offers a fingerprint
   (skippable): `first-user --fingerprint` runs deniald's fingerprint session
   for the new account, opened by its PIN.
@@ -380,15 +454,34 @@ Users install from `https://packages.denialwm.org/images/`, as the manual's
 `manual/content/docs/install-on-a-phone.md`, English and Chinese):
 
     image/build --droidloom --published        # no --dev-access
-    image/publish denial-repo nx809j=/path/to/boot-321.img
+    image/publish denial-repo --note "One line on what changed" nx809j=/path/to/boot-321.img
 
-`image/publish HOST [CODENAME=BOOT_IMAGE...]` packs `out/` as
-`denial-mobile-DATE.zip` and each boot image as
-`boot/CODENAME/CODENAME-NAME.zip`, each with a `.sha256`, and uploads them;
-it refuses an image or init_boot built with `--dev-access`. For a phone that
-joins the image already published, `image/publish denial-repo --boot-only
-CODENAME=BOOT_IMAGE` sends its boot image alone. The server keeps
-the two newest images. Test the image on a phone first, then publish that
+`image/publish HOST [--boot-only] [--init-boot IMAGE] [--note TEXT]
+[CODENAME=BOOT_IMAGE...]` packs `out/` as `denial-mobile-DATE.zip` and each
+boot image as `boot/CODENAME/CODENAME-NAME.zip`, each with a `.sha256`, and
+uploads them; it refuses an image or init_boot built with `--dev-access`.
+For a phone that joins the image already published, `image/publish
+denial-repo --boot-only CODENAME=BOOT_IMAGE` sends its boot image alone.
+The server keeps the two newest images.
+
+Installed phones take kernels and init_boots from Packages, never from
+pacman (`services/boot/phonewave-boot`). Each publish also puts every boot
+image and the image's init_boot up compressed and adds them to the signed
+list `boot/index.json.asc`: `image/boot-list` reads the kernel version and
+build day from the image, and the init_boot's release from its
+`/etc/init-boot-release`, and refuses an init_boot built from uncommitted
+sources. The list is signed here with Denial's release key
+(`denial/tools/denial-release-key sign-file`): `~/.config/denial-os/release-key`
+names its encrypted archive (`archive=`) and recovery file (`recovery=`),
+and the passphrase is asked once. The server's list is checked against
+the repository key before anything is added, and goes up last. A new
+init_boot alone, for every installed phone: `image/publish denial-repo
+--boot-only --init-boot /mnt/development/phonewave-cache/image/out/init_boot.img`.
+Each phone, and the init_boot, keep five releases; `--note` is the line
+Packages shows beside each release it adds. A phone joins the list only
+with a `[boot]` in its `devices/CODENAME/device.toml`: its partitions,
+whether the running system writes them (`running`), and whether its
+bootloader's fastboot does (`bootloader`). Test the image on a phone first, then publish that
 same build. After publishing, bring the manual page up to date: the image's
 name in its links and commands, and the device table's boot image and
 tested stock firmware. A device joins the table when the published image
@@ -413,9 +506,17 @@ the initramfs rescue, and keeps the phone's SSH host keys.
 - Output and caches live in `/mnt/development/phonewave-cache`
   (`PHONEWAVE_CACHE`), never in home; the image in `image/out/`.
 - No root needed: the build runs in a user namespace, with the workstation's
-  `/dev` and `/sys` out of reach of the install scripts. QEMU comes from
-  Arch's `qemu-user-static`, checked against Arch's keyring; Arch Linux ARM's
-  keyring is trusted only through its pinned build key.
+  `/dev` and `/sys` out of reach of the install scripts. QEMU is
+  `PHONEWAVE_QEMU`, else the workstation's `qemu-aarch64-static` (a static
+  build, such as Fedora's `qemu-user-static-aarch64`), else Arch's
+  `qemu-user-static`, downloaded and checked against Arch's keyring; Arch
+  Linux ARM's keyring is trusted only through its pinned build key.
+- The init_boot comes last, so `image/init-boot --check` runs first: the
+  font in `PHONEWAVE_KERNEL`'s `lib/fonts`, the vault's
+  `image/initramfs-bin/`, and a cross compiler that links static programs.
+  A compiler with no C library of its own (Fedora's
+  `aarch64-linux-gnu-gcc`) links against the `PHONEWAVE_SYSROOT` Arch Linux
+  ARM root, as the recipes do.
 - About two minutes once packages are cached. `--dev-access` puts in root's
   SSH keys from every phone's vault, the vault's `image/private-rootfs/`
   (the Wi-Fi network), the owner's wallpaper (`image/wallpaper/`) and the

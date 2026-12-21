@@ -57,6 +57,14 @@ to stop in the rescue, then `fastboot flash boot boot-NNN.img` (a known-good
 release from the vault) and `fastboot reboot`. If nothing boots, the
 partitions are restored over EDL.
 
+Packages writes the same two partitions for a user, through
+`services/boot/phonewave-boot`: the running slot's `boot` or `init_boot`,
+never `_b`, and only what the signed list offers for nx809j. Its
+`device.toml` says `bootloader = false`, so Packages warns that a startup
+which never runs needs EDL. The kept image (`/var/lib/phonewave-boot/previous/`)
+goes back from Packages, from the rescue (Volume Up twice for the kernel,
+Volume Down twice for the init_boot) or with `fastboot oem restore`.
+
 ## Switching slots
 
 This bootloader's fastboot has no `set_active`, and it marks the active
@@ -146,13 +154,12 @@ name does not load here. To refresh it, read it from the booted slot's
 ## Audio
 
 The ADSP's audio graphs are the topology `qcom/kaanapali/Nubia-NX809J-tplg.bin`,
-built from `audio/topology/Nubia-NX809J.m4` (Linaro's audioreach-topology
-templates at 592149f, in `audioreach/` and `util/`). `boot/build-boot.sh`
-builds it so for every boot image; the vault's copy is the shipped one:
+built from `audio/topology/Nubia-NX809J.m4` with Phonewave's AudioReach
+macros (`services/audio/topology`). `boot/build-boot.sh` builds it so for
+every boot image; the vault's copy is the shipped one:
 
 ```
-T=devices/nx809j/audio/topology
-m4 -I $T $T/Nubia-NX809J.m4 > Nubia-NX809J.conf
+m4 -I services/audio/topology devices/nx809j/audio/topology/Nubia-NX809J.m4 > Nubia-NX809J.conf
 alsatplg -c Nubia-NX809J.conf -o Nubia-NX809J-tplg.bin
 ```
 
@@ -258,7 +265,7 @@ core: lsm6dsv accelerometer and gyroscope, stk3a7x light and proximity,
 ak0991x magnetometer, through the core's AKM rotation vector for the
 compass. The ADSP reads its sensor
 configuration from the host when it starts, so the tail turns on
-`hexagonrpcd.service` (services/sensors/hexagonrpcd), which serves it from
+`hexagonrpcd@adsp.service` (services/sensors/hexagonrpcd), which serves it from
 the stock `vendor_b` and persist, copied at each start, read-only.
 `steinerctl list accel proximity ambient_light` shows the three sensors.
 
@@ -294,8 +301,8 @@ contact and the warm worker, and points at the signed app,
 `firmware/goodix/goodixfp64.elf`, which
 `services/fingerprint/goodix/build.py --assemble-only` assembles from the
 stock `vendor_firmware_mnt`. `denial/fingerprint.json` places the mark. The
-tail also turns on the Goodix PIN and secure storage units, with fprintd's
-`70-goodix.conf` drop-in.
+tail's `phone.conf` also turns on the Goodix PIN and secure storage units,
+which fprintd then requires.
 
 | Path | What |
 |---|---|

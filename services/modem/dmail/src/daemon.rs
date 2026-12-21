@@ -18,7 +18,7 @@ use async_signal::Signals;
 use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
-use crate::config::{self, Device, Settings};
+use crate::config::{self, Device, Qmap, Settings};
 use crate::ims::{self, Registration};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::qmi::{self, Client, Message, service};
@@ -48,6 +48,8 @@ const READY_WAIT: Duration = Duration::from_secs(20);
 /// This many modem crashes within `CRASH_WINDOW` and dmail gives up.
 const CRASH_LIMIT: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
+/// Where the kernel lists remote processors.
+const REMOTEPROC: &str = "/sys/class/remoteproc";
 const LINK: &str = "rmnet_data0";
 const MUX_ID: u8 = 1;
 const ROUTE_METRIC: u32 = 10000;
@@ -261,6 +263,7 @@ impl Daemon<'_> {
                 Command::NameLost(name) => {
                     self.location.remove(&name);
                 }
+                Command::Unlocked => {}
             }
         }
     }
@@ -352,6 +355,7 @@ impl Daemon<'_> {
         // Watched from here on: the modem can go away while it comes up.
         let (tx, rx) = async_channel::unbounded();
         let watch = watch_services(self.ex, lookup, found, tx.clone());
+        let crash = watch_crash(self.ex, tx.clone());
         let gone = async {
             let _ = rx.recv().await;
             Ok(false)
@@ -374,6 +378,7 @@ impl Daemon<'_> {
             forward(self.ex, m.wms.clone(), Event::Wms, tx.clone()),
             forward(self.ex, m.voice.clone(), Event::Voice, tx.clone()),
             watch,
+            crash,
         ];
         let ims_tx = tx.clone();
         let events = tx.clone();
@@ -385,6 +390,7 @@ impl Daemon<'_> {
             m,
             netlink: Netlink::new().map_err(|e| format!("rtnetlink: {e}"))?,
             endpoint: self.device.endpoint()?,
+            qmap: self.device.data.qmap().ok_or("qmap is \"v4\" or \"v5\"")?,
             sim: Sim::Missing,
             attached: false,
             port_ready: false,
@@ -614,7 +620,8 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
         .unwrap()
         .log_call(&t.call.number, t.call.incoming, outcome, times);
     match logged {
-        Ok(id) => d.bus.call_logged(id),
+        Ok(Some(id)) => d.bus.call_logged(id),
+        Ok(None) => {}
         Err(e) => log(format!("logging call {}: {e}", t.call.id)),
     }
 }
@@ -812,6 +819,115 @@ fn watch_services(
     })
 }
 
+/// The remote processor named `modem` under `class`, if there is one.
+fn modem_remoteproc(class: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(class)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| std::fs::read_to_string(p.join("name")).is_ok_and(|n| n.trim() == "modem"))
+}
+
+/// Reports the modem crashing. modem-setup turns kernel recovery off, and
+/// the kernel then leaves a crashed modem's services registered: QRTR never
+/// reports them leaving, so watch_services alone would wait forever. The
+/// remoteproc's state says `crashed` instead, and the kernel notifies the
+/// attribute when it changes, so a thread sleeps in poll() on it until then.
+/// A modem without a remoteproc is followed through QRTR only.
+fn watch_crash(ex: &LocalExecutor<'static>, tx: Sender<Event>) -> Task<()> {
+    ex.spawn(async move {
+        let Some(rproc) = modem_remoteproc(Path::new(REMOTEPROC)) else {
+            return;
+        };
+        // Dropped with this task, when the modem's life ends another way:
+        // it wakes the thread, which then returns.
+        let cancel = match Cancel::new() {
+            Ok(cancel) => cancel,
+            Err(e) => {
+                log(format!("following the modem's state: {e}"));
+                return;
+            }
+        };
+        let fd = cancel.0.clone();
+        let state = rproc.join("state");
+        match blocking::unblock(move || wait_crashed(&state, &fd)).await {
+            Ok(true) => {
+                log("the modem crashed");
+                let _ = tx.send(Event::ModemGone).await;
+            }
+            Ok(false) => {}
+            Err(e) => log(format!("following the modem's state: {e}")),
+        }
+        drop(cancel);
+    })
+}
+
+/// An eventfd that wakes wait_crashed when it is dropped.
+struct Cancel(Arc<std::os::fd::OwnedFd>);
+
+impl Cancel {
+    fn new() -> std::io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: eventfd() returns a new descriptor, or -1.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd is a new descriptor that nothing else owns.
+        Ok(Self(Arc::new(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(fd)
+        })))
+    }
+}
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: writes 8 bytes from a live buffer to an owned eventfd.
+        unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+}
+
+/// Returns true once `state` reads `crashed`, false once `cancel` is
+/// signalled. Each read rearms the sysfs notification; poll() then wakes on
+/// the next change (POLLPRI) or on `cancel` (POLLIN).
+fn wait_crashed(state: &Path, cancel: &std::os::fd::OwnedFd) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(state)?;
+    let mut buf = [0u8; 32];
+    loop {
+        let n = file.read_at(&mut buf, 0)?;
+        if buf[..n].trim_ascii() == b"crashed" {
+            return Ok(true);
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLPRI,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cancel.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: fds is a live array of two pollfd.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if fds[1].revents != 0 {
+            return Ok(false);
+        }
+    }
+}
+
 /// Reports changes to the routing table, for cellular DNS.
 fn watch_routes(ex: &LocalExecutor<'static>, routes: RouteWatch, tx: Sender<Event>) -> Task<()> {
     ex.spawn(async move {
@@ -843,6 +959,8 @@ struct Life {
     m: Modem,
     netlink: Netlink,
     endpoint: data::Endpoint,
+    /// The data port's framing, from the device file.
+    qmap: Qmap,
     sim: Sim,
     /// Registered with packet service attached.
     attached: bool,
@@ -1208,7 +1326,7 @@ impl Life {
         let report = move |r| {
             let _ = tx.try_send(Event::Ims(r));
         };
-        Some(d.ex.spawn(ims::run(config, parent, self.endpoint, report)))
+        Some(d.ex.spawn(ims::run(config, parent, self.endpoint, self.qmap, report)))
     }
 
     async fn on_ims(&mut self, d: &Daemon<'_>, props: &mut ModemProps, r: Registration) {
@@ -1341,7 +1459,12 @@ impl Life {
         // The link is dmail's alone: whatever is left of it is stale.
         self.drop_link();
         self.netlink
-            .add_rmnet(&cfg.ipa_netdev, LINK, MUX_ID.into(), netlink::RMNET_FLAGS)
+            .add_rmnet(
+                &cfg.ipa_netdev,
+                LINK,
+                MUX_ID.into(),
+                netlink::rmnet_flags(self.qmap),
+            )
             .map_err(net)?;
 
         data::bind_mux(&self.m.wds, self.endpoint, MUX_ID)
@@ -1393,6 +1516,7 @@ impl Life {
         data::set_format(
             &self.m.wda,
             self.endpoint,
+            self.qmap,
             cfg.dl_datagrams,
             cfg.dl_datagram_size,
         )
@@ -1619,6 +1743,8 @@ impl Life {
                     log(format!("location: {e:?}"));
                 }
             }
+            // This modem fetches no MMS.
+            Command::Unlocked => {}
             Command::Hold(id, hold, reply) => {
                 let states: Vec<_> = self
                     .calls
@@ -1825,7 +1951,9 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
         Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
-        Ok(pdu::Tpdu::PortData(p)) => return port_data(d, tpdu, &p),
+        Ok(pdu::Tpdu::PortData(p)) => {
+            return port_data(&mut d.store.lock().unwrap(), tpdu, &p, now());
+        }
         Err(e) => {
             log(format!("undecodable SMS: {e}"));
             return;
@@ -1858,8 +1986,9 @@ const MMS_EXPIRY: i64 = 7 * 24 * 60 * 60;
 /// until the message is fetched (on a SIT modem; see sit::life). A push
 /// split over several SMS waits in the store for its other parts: the SMS
 /// are acked as they come, so a part held only in memory would be lost.
-/// Every backend sends its port data here.
-pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
+/// Every backend sends its port data here, as does the unlock with what came
+/// while the phone was locked (`now` is when it came).
+pub(crate) fn port_data(store: &mut Store, tpdu: &[u8], p: &pdu::PortData, now: i64) {
     use crate::mms::{self, pdu::Expiry};
     if p.port != mms::WAP_PUSH_PORT {
         return log(format!(
@@ -1871,7 +2000,7 @@ pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
     let joined;
     let data = match p.part {
         None => &p.data,
-        Some(part) => match d.store.lock().unwrap().port_part(tpdu, p, part, now()) {
+        Some(part) => match store.port_part(tpdu, p, part, now) {
             Ok(Some(data)) => {
                 joined = data;
                 &joined
@@ -1897,21 +2026,13 @@ pub(crate) fn port_data(d: &Daemon<'_>, tpdu: &[u8], p: &pdu::PortData) {
         Ok(None) => return log("MMS push other than a notice: not read"),
         Err(e) => return log(format!("MMS notice: {e}")),
     };
-    let now = now();
     let expires = match n.expiry {
         Some(Expiry::At(t)) => t,
         Some(Expiry::After(s)) => now.saturating_add(s.min(i64::MAX as u64) as i64),
         None => now + MMS_EXPIRY,
     };
     let sender = n.from.as_deref().unwrap_or(&p.sender);
-    let kept = d.store.lock().unwrap().mms_notice(
-        &n.transaction_id,
-        &n.location,
-        sender,
-        n.size,
-        now,
-        expires,
-    );
+    let kept = store.mms_notice(&n.transaction_id, &n.location, sender, n.size, now, expires);
     match kept {
         Ok(true) => log(format!(
             "MMS notice: {} octets to fetch",
@@ -2282,5 +2403,36 @@ mod tests {
         assert!((to_68(Some(39)) - 1.518).abs() < 1e-3);
         assert!((to_68(Some(68)) - 1.0).abs() < 1e-9);
         assert_eq!(to_68(None), 1.0);
+    }
+
+    #[test]
+    fn finds_the_modem_remoteproc_by_name() {
+        let class = std::env::temp_dir().join(format!("dmail-rproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&class);
+        for (dir, name) in [("remoteproc0", "adsp\n"), ("remoteproc1", "modem\n")] {
+            std::fs::create_dir_all(class.join(dir)).unwrap();
+            std::fs::write(class.join(dir).join("name"), name).unwrap();
+        }
+        assert_eq!(modem_remoteproc(&class), Some(class.join("remoteproc1")));
+        std::fs::write(class.join("remoteproc1").join("name"), "cdsp\n").unwrap();
+        assert_eq!(modem_remoteproc(&class), None);
+        std::fs::remove_dir_all(&class).unwrap();
+        assert_eq!(modem_remoteproc(&class), None);
+    }
+
+    #[test]
+    fn waits_for_a_crash_until_cancelled() {
+        let state = std::env::temp_dir().join(format!("dmail-state-{}", std::process::id()));
+        std::fs::write(&state, "crashed\n").unwrap();
+        let cancel = Cancel::new().unwrap();
+        assert!(wait_crashed(&state, &cancel.0).unwrap());
+        // A regular file never reports POLLPRI, so only the cancel ends this.
+        std::fs::write(&state, "running\n").unwrap();
+        let fd = cancel.0.clone();
+        let path = state.clone();
+        let waiter = std::thread::spawn(move || wait_crashed(&path, &fd).unwrap());
+        drop(cancel);
+        assert!(!waiter.join().unwrap());
+        std::fs::remove_file(&state).unwrap();
     }
 }

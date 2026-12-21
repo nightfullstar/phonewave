@@ -40,9 +40,13 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
 
 1. If `/usr/lib/dmail/modem-setup` exists, dmail runs it and waits. It comes
    with dmail (`packaging/modem-setup`) and does what a modem needs before
-   it answers. Exit 0 means the services will appear. A failure, or no
+   it answers, first waiting up to 30 s for the modem's driver to bind.
+   Exit 0 means the services will appear. A failure, or no
    exit within 60 s, sets State to `failed`; its output goes to the journal.
    No script: dmail goes straight on. Aston has one, roadstr has none.
+   On SM7250 it also keeps the ADSP offline while the modem boots the
+   WCN3990's WLAN firmware and starts it once WLFW is up (Pixel 5a,
+   issue #10).
 2. dmail waits for the QRTR services it uses: DMS, UIM, NAS, WDS, WMS, DPM,
    WDA, Voice. Not all of them within 30 s: `failed`.
 3. DMS: operating mode online.
@@ -96,8 +100,12 @@ rmtfs, read-only on the phone's own EFS partitions, and tqftpserv, and waits
 until rmtfs serves. Then it starts the modem.
 
 Modem crash: QRTR reports the services gone, also while the modem is still
-coming up. dmail runs `modem-setup` again, if there is one, and rebuilds its
-clients from step 2. Without a script, kernel recovery restarts the modem.
+coming up. With recovery off the kernel leaves a crashed modem's services
+registered, so dmail also waits on the modem remoteproc's `state`, which the
+kernel notifies when it changes (poll() for POLLPRI, no timer), and takes
+`crashed` for the modem going away. dmail runs `modem-setup` again, if there
+is one, and rebuilds its clients from step 2. Without a script, kernel
+recovery restarts the modem.
 After 3 crashes in 10 minutes dmail stops restarting it and reports `failed`
 until the services come back. Coredumps stay off.
 
@@ -128,9 +136,10 @@ One internet session on mux 1. The proven sequence:
 
 1. DPM open port: embedded endpoint 1, rx 2, tx 24 (device config).
 2. WDA data format: raw IP, QMAPv5 both ways, 16 datagrams of 8192 bytes
-   (device config).
+   (device config). An IPA older than v4.5 has no QMAPv5: `qmap = "v4"`
+   asks for QMAPv4 instead (QMAP with MAPv4 checksums).
 3. rmnet: `rmnet_data0` on `rmnet_ipa0`, mux 1, deaggregation and MAPv5
-   checksums on.
+   checksums on (MAPv4 with `qmap = "v4"`).
 4. WDS: bind the mux port, IPv4, start network with the APN, read the current
    settings.
 5. dmail sets address, MTU and routes on `rmnet_data0` over rtnetlink.
@@ -221,8 +230,8 @@ Checked on aston, 2026-10-21, to the SIM's own number: `sent` after 1.1 s,
 the copy received after 1.2 s, `delivered` after 6.7 s; the modem's reference
 matched the report's.
 
-Store: SQLite in `/var/lib/dmail/messages.db`, readable by dmail only. Apps
-read it through D-Bus. Schema steps are counted in `PRAGMA user_version` and
+Store: SQLite in `/var/lib/dmail/store/messages.db`, readable by dmail only,
+with the call log, and MMS parts in `store/mms/`. Apps read it through D-Bus. Schema steps are counted in `PRAGMA user_version` and
 only ever added: each runs once, at start, in a transaction of its own. Step
 1 is the first schema, which stores from before the count already have; step
 2 adds blocked messages, the archive, the block list, delivery reports and
@@ -233,6 +242,26 @@ last one comes (they are acked as they come, so memory alone would lose
 them) and drops a group whose last part has not come within a day. An
 older dmail on a newer store still runs and ignores what it does not know. Before a phone's store takes a
 step for the first time, a copy goes beside it as `messages.db.before-<date>`.
+
+Locked phone: where the phone encrypts its data, `store/` is under the key
+of the person's PIN (dmail names it in phonewave-encryption's `folders.d`), so
+after a restart it stays closed until the PIN. dmail starts all the same, as
+calls and SMS come in before anyone unlocks, with an empty store in place of
+the real one. Each received SMS, status report, MMS notice and ended call is
+sealed to the inbox key (an X25519 sealed box) and written to `inbox/`, a
+file each, as it comes: the modem acks what it hands over, so memory alone
+would lose it to a restart. The public half of the key is `inbox.pub`,
+beside the store; the secret half is `store/inbox.key`, made at the first
+start that opens the store. Sending refuses until the PIN and nothing
+fetches MMS. Once the PIN opened the key, phonewave-encryption reloads dmail
+(SIGHUP): dmail opens the store, takes the sealed files in, in the order
+they came and as they would have gone then (the block list applies here),
+sends `MessageReceived`, `MessageChanged` and `CallLogged` for them, and on a
+SIT modem fetches the MMS notices among them. A start with the phone
+unlocked takes in what a locked start that never saw the PIN left. A dmail
+from before kept the store in `/var/lib/dmail/` itself: the first start that
+opens the store moves it into `store/`, the MMS parts' paths with it.
+Settings stay beside the store, readable while locked.
 
 Conversations: one per peer. Phone numbers match on their last 9 digits, as
 on Android (whole numbers when shorter than 7 digits): the network sends
@@ -545,10 +574,12 @@ leaving do on QMI.
 **Boot.** Every step is safe to repeat, so dmail always runs all of them;
 a carrier config the CP already has answers "already loaded".
 
-1. `modem-setup`: with no `/dev/wwan0sit0`, a devlink reload of the control
-   device boots the CP (3.5 s on the Pixel 6); it waits up to 20 s for the
-   port. The stock partitions the CP's file server (rfsd) and the carrier
-   database need are the device's to mount, read-only.
+1. `modem-setup`: it waits up to 30 s for the control device to bind on
+   SPI, then, with no `/dev/wwan0sit0`, starts `run-persist.mount` (the CP
+   reads its cpsha there) and a devlink reload of the control device boots
+   the CP (3.5 s on the Pixel 6); it waits up to 20 s for the port. The
+   stock partitions the CP's file server (rfsd) and the carrier database
+   need are the boot image's to mount, read-only (`stock-firmware.conf`).
 2. Slot map: the tray SIM (physical 0) to logical slot 0. Without it the
    card never shows its applications. A cold CP does not answer it but takes
    it.
@@ -773,6 +804,9 @@ dl_datagram_size = 8192
 mtu_max = 1492
 ```
 
+`qmap` is `"v5"` for an IPA v4.5 or later, `"v4"` before that (WDA QMAPv4:
+QMAP with the MAPv4 checksum header and trailer).
+
 With VoLTE or, on a Shannon modem, IMS, `[ims]` names the phone as its
 stock Android does, from the stock build's properties (`device`, the code
 name, only for SIT):
@@ -793,7 +827,7 @@ A Shannon modem has a `[sit]` section instead of `[data]`:
 port = "wwan0sit0"
 # the confpack as the CP sees it (over RFS) and as dmail reads it
 confpack = "/mnt/vendor/modem_img/images/default/confpack"
-cfg_db = "/run/oriole/modem/images/default/confpack/cfg.db"
+cfg_db = "/run/stock-firmware/modem/images/default/confpack/cfg.db"
 nr_mode = 1                 # 5G NSA only
 preferred_network_type = 9  # LTE, WCDMA, GSM
 
